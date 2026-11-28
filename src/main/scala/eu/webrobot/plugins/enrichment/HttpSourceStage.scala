@@ -45,6 +45,15 @@ import scala.util.matching.Regex
  *       filter: { cod_cpv: '^72', provincia: 'MILANO|ROMA' }    # optional: column -> regex, all must match
  *       limit: 0                    # optional max rows per file (0 = all)
  *       sourceColumn: source_url    # optional: add the file URL to each row
+ * # 4) a file WITHOUT a header row: name the columns (e.g. the Common Crawl web graph, tab-separated, gzipped)
+ * - stage: httpSource
+ *   args:
+ *     - url: "https://data.commoncrawl.org/projects/hyperlinkgraph/cc-main-2026-aug-sep-oct/domain/cc-main-2026-aug-sep-oct-domain-edges.txt.gz"
+ *       format: csv
+ *       delimiter: "\\t"
+ *       header: [from_id, to_id]    # the first line is data
+ *       filter: { to_id: '^(95127825|123666781)$' }   # who links to these domains (ids from the -vertices file)
+ *       timeout: 7200000
  * }}}
  * `${VAR}` in url/body/headers is substituted from the executor ENV (e.g. a key injected from a
  * cloud_credential). With no `record`, the whole JSON body is one record (one row).
@@ -186,7 +195,12 @@ object HttpSourceStage {
       } else if (gunzip) new GZIPInputStream(raw) else raw
     val reader = new CsvReader(new BufferedReader(new InputStreamReader(in, charset), 1 << 16), delim)
 
-    val header = reader.next().map(_.map(h => h.replace("﻿", "").trim)).getOrElse(Array.empty[String])
+    // `header: [a, b, c]` names the columns of a file WITHOUT a header row (the first row is then data);
+    // `skipLines: n` drops n leading lines first (e.g. a '#…' comment line).
+    val given  = asList(spec.getOrElse("header", null)).map(_.trim).filter(_.nonEmpty)
+    (0 until intOf(spec, "skipLines", 0)).foreach(_ => reader.next())
+    val header = if (given.nonEmpty) given.toArray
+                 else reader.next().map(_.map(h => h.replace("﻿", "").trim)).getOrElse(Array.empty[String])
     if (header.isEmpty) { reader.close(); return Iterator.empty }
     val idx    = header.zipWithIndex.toMap
     val keep: Vector[(String, Int)] =
