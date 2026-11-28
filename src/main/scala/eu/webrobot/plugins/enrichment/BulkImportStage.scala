@@ -130,7 +130,12 @@ object BulkImportStage {
       private var nextRow: Option[WRow] = None
       private def fill(): Unit = if (nextRow.isEmpty && !done) {
         // one gzip stream per output: a single one, or one per bucket (bucket=K/ directories, K = column value mod N)
-        val outs = Array.fill(math.max(1, buckets)) { val b = new ByteArrayOutputStream(if (buckets > 1) 1 << 20 else 8 << 20); (b, new GZIPOutputStream(b, 1 << 16)) }
+        val outs = Array.fill(math.max(1, buckets)) {
+          val b = new ByteArrayOutputStream(if (buckets > 1) 1 << 20 else 8 << 20)
+          // many outputs at once: fastest compression, or one core spends the whole import deflating
+          val g = if (buckets > 1) new GZIPOutputStream(b, 1 << 16) { `def`.setLevel(1) } else new GZIPOutputStream(b, 1 << 16)
+          (b, g: GZIPOutputStream)
+        }
         outs.foreach { case (_, g) => header.foreach { h => g.write(h.getBytes(UTF_8)); g.write('\n') } }
         val counts = new Array[Long](outs.length)
         var n = 0L
@@ -145,14 +150,12 @@ object BulkImportStage {
         outs.foreach(_._2.close())
         if (line == null || (maxLines > 0 && total >= maxLines)) { done = true; Try(reader.close()) }
         if (n > 0) {
-          var bytes = 0L
-          outs.indices.foreach { k =>
-            if (counts(k) > 0) {
-              val key  = if (buckets > 1) f"${prefix}bucket=$k/$tag$part%05d.$ext" else f"$prefix$tag$part%05d.$ext"
-              val data = outs(k)._1.toByteArray
-              put(store, bucket, key, data); bytes += data.length
-            }
+          val todo = outs.indices.filter(counts(_) > 0).map { k =>
+            val key = if (buckets > 1) f"${prefix}bucket=$k/$tag$part%05d.$ext" else f"$prefix$tag$part%05d.$ext"
+            (key, outs(k)._1.toByteArray)
           }
+          val bytes = todo.map(_._2.length.toLong).sum
+          putAll(store, bucket, todo)
           val where = if (buckets > 1) s"s3a://$bucket/${prefix}bucket=*/ ($buckets buckets)" else f"s3a://$bucket/$prefix$tag$part%05d.$ext"
           ctx.log(s"[bulkImport] part $part: $n lines, $bytes bytes → $where (total $total)")
           nextRow = Some(WRow.empty.set("part", part.toString).set("path", where)
@@ -170,6 +173,19 @@ object BulkImportStage {
     val i = s.indexOf('/')
     if (i < 0) (s, "") else (s.substring(0, i), s.substring(i + 1))
   }
+
+  /** Uploads the objects of one part, up to 8 at a time; the first failure (after its retries) is raised. */
+  private def putAll(store: Store, bucket: String, objects: Seq[(String, Array[Byte])]): Unit =
+    if (objects.size == 1) put(store, bucket, objects.head._1, objects.head._2)
+    else {
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+      try {
+        val running = objects.map { case (key, data) =>
+          pool.submit(new java.util.concurrent.Callable[Unit] { def call(): Unit = put(store, bucket, key, data) })
+        }
+        running.foreach(_.get())
+      } finally pool.shutdownNow()
+    }
 
   // ── S3 PUT signed with AWS Signature V4 (path style) ─────────────────────────────────────────────
 
