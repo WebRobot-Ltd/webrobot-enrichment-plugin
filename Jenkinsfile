@@ -43,7 +43,7 @@ spec:
         // Jenkins credentials only — NEVER hardcode secrets (this repo is PUBLIC).
         GITHUB = credentials('github-token-1')   // _USR = actor, _PSW = token WITH packages access (reads the published SDK)
         MINIO  = credentials('minio-creds')    // _USR = access key, _PSW = secret (plugin jar store)
-        MINIO_ENDPOINT = 'https://s3.metaglobe.finance'
+        MINIO_ENDPOINT = 'http://minio.nuvolaris.svc.cluster.local:9000'   // in-cluster: the public name depends on the metaglobe.finance DNS
         MINIO_BUCKET   = 'sparklogs-data'
         MINIO_ALIAS    = 'minio-local'
         API_ENDPOINT   = 'http://webrobot-jersey-api-service.webrobot.svc.cluster.local:8020'
