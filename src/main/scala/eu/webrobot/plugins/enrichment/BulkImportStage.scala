@@ -26,7 +26,7 @@ import scala.util.Try
  * - stage: bulkImport
  *   args:
  *     - url: "https://data.commoncrawl.org/projects/hyperlinkgraph/cc-main-2026-sep-oct-nov/domain/cc-main-2026-sep-oct-nov-domain-vertices.txt.gz"
- *       out: "s3a://sparklogs-data/ccgraph/cc-main-2026-sep-oct-nov/domain-vertices/"   # bucket + prefix
+ *       out: "s3a://sparklogs-data/job-outputs/org-<org>/ccgraph/cc-main-2026-sep-oct-nov/domain-vertices/"   # bucket + prefix the job's keys may write (the tenant's prefix)
  *       chunkLines: 5000000      # lines per part (default 5,000,000)
  *       ext: "tsv.gz"            # part file extension (default tsv.gz)
  *       skipPrefix: "#"          # optional: drop lines starting with this (comments)
@@ -34,7 +34,8 @@ import scala.util.Try
  *       maxLines: 0              # optional: stop after N lines (tests); 0 = all
  * }}}
  * Object store: endpoint and keys of the job's own s3a configuration (spark.hadoop.fs.s3a.*), or `endpoint` in the
- * spec; requests are signed with AWS SigV4 (path style), no extra dependency. The part objects are overwritten.
+ * spec; requests are signed with AWS SigV4 (path style), no extra dependency. The keys are the tenant's: `out` must be
+ * under a prefix they may write (job-outputs/org-<org>/…), otherwise MinIO answers 403. The part objects are overwritten.
  */
 class BulkImportStage extends WSourceStage {
 
@@ -75,12 +76,18 @@ object BulkImportStage {
   private lazy val http: HttpClient =
     HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).followRedirects(HttpClient.Redirect.NORMAL).build()
 
-  private def open(url: String, timeoutMs: Long): InputStream = {
+  /** Opens the source; a busy server (429/5xx, e.g. Common Crawl "SlowDown") is retried with a growing pause. */
+  private def open(url: String, timeoutMs: Long, attempts: Int = 6): InputStream = {
     val req = HttpRequest.newBuilder(URI.create(url)).GET().timeout(Duration.ofMillis(timeoutMs))
       .header("User-Agent", "WebRobotBot/1.0 (+https://www.webrobot.eu/bot)").build()
     val resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream())
-    if (resp.statusCode() / 100 != 2) { Try(resp.body().close()); throw new RuntimeException(s"bulkImport ${resp.statusCode()}: $url") }
-    resp.body()
+    val code = resp.statusCode()
+    if (code / 100 == 2) resp.body()
+    else {
+      Try(resp.body().close())
+      if ((code == 429 || code >= 500) && attempts > 1) { Thread.sleep(20000L * (7 - attempts)); open(url, timeoutMs, attempts - 1) }
+      else throw new RuntimeException(s"bulkImport $code: $url")
+    }
   }
 
   /** Streams one URL into parts; each part is uploaded when full and yields its row. */
