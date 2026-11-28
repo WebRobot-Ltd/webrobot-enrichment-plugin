@@ -32,6 +32,9 @@ import scala.util.Try
  *       skipPrefix: "#"          # optional: drop lines starting with this (comments)
  *       keepHeader: false        # optional: the first line is a header, repeated at the top of every part
  *       maxLines: 0              # optional: stop after N lines (tests); 0 = all
+ *       bucket: { column: 1, count: 64 }   # optional: split each part into bucket=K/ directories, K = value of that
+ *                                          # (0-based, tab-separated) column mod count — e.g. the target id of a link,
+ *                                          # so one target's rows live in one bucket (an external table partitioned by bucket)
  * }}}
  * Object store: endpoint and keys of the job's own s3a configuration (spark.hadoop.fs.s3a.*), or `endpoint` in the
  * spec; requests are signed with AWS SigV4 (path style), no extra dependency. The keys are the tenant's: `out` must be
@@ -105,6 +108,20 @@ object BulkImportStage {
     val in     = if (gunzip) new GZIPInputStream(raw, 1 << 16) else raw
     val reader = new BufferedReader(new InputStreamReader(in, UTF_8), 1 << 20)
     val header = if (keepHeader) Option(reader.readLine()) else None
+    // optional split into N buckets of one column (e.g. the target id of a link): `bucket: {column: 1, count: 64}`
+    val bspec    = HttpSourceStage.asMap(spec.getOrElse("bucket", null))
+    val buckets  = math.max(0, math.min(1024, long(bspec, "count", 0L).toInt))
+    val bcol     = math.max(0, long(bspec, "column", 0L).toInt)
+    val bdelim   = str(bspec, "delimiter", "\t") match { case "\\t" | "\t" => '\t'; case d => d.charAt(0) }
+    def bucketOf(line: String): Int = {
+      var start = 0; var i = 0
+      while (i < bcol && start >= 0) { start = line.indexOf(bdelim, start) match { case -1 => -1; case j => j + 1 }; i += 1 }
+      if (start < 0) return 0
+      val end = line.indexOf(bdelim, start) match { case -1 => line.length; case j => j }
+      val v = line.substring(start, end).trim
+      val h = Try(v.toLong).getOrElse(v.hashCode.toLong)
+      (((h % buckets) + buckets) % buckets).toInt
+    }
     var total  = 0L
     var part   = 0
     var done   = false
@@ -112,24 +129,34 @@ object BulkImportStage {
     new Iterator[WRow] {
       private var nextRow: Option[WRow] = None
       private def fill(): Unit = if (nextRow.isEmpty && !done) {
-        val buf = new ByteArrayOutputStream(8 << 20)
-        val gz  = new GZIPOutputStream(buf, 1 << 16)
-        header.foreach { h => gz.write(h.getBytes(UTF_8)); gz.write('\n') }
+        // one gzip stream per output: a single one, or one per bucket (bucket=K/ directories, K = column value mod N)
+        val outs = Array.fill(math.max(1, buckets)) { val b = new ByteArrayOutputStream(if (buckets > 1) 1 << 20 else 8 << 20); (b, new GZIPOutputStream(b, 1 << 16)) }
+        outs.foreach { case (_, g) => header.foreach { h => g.write(h.getBytes(UTF_8)); g.write('\n') } }
+        val counts = new Array[Long](outs.length)
         var n = 0L
         var line = reader.readLine()
         while (line != null && n < chunk && (maxLines <= 0 || total < maxLines)) {
-          if (skip.isEmpty || !line.startsWith(skip)) { gz.write(line.getBytes(UTF_8)); gz.write('\n'); n += 1; total += 1 }
+          if (skip.isEmpty || !line.startsWith(skip)) {
+            val k = if (buckets > 1) bucketOf(line) else 0
+            outs(k)._2.write(line.getBytes(UTF_8)); outs(k)._2.write('\n'); counts(k) += 1; n += 1; total += 1
+          }
           if (n < chunk && (maxLines <= 0 || total < maxLines)) line = reader.readLine()
         }
-        gz.close()
+        outs.foreach(_._2.close())
         if (line == null || (maxLines > 0 && total >= maxLines)) { done = true; Try(reader.close()) }
         if (n > 0) {
-          val key  = f"$prefix$tag$part%05d.$ext"
-          val data = buf.toByteArray
-          put(store, bucket, key, data)
-          ctx.log(s"[bulkImport] part $part: $n lines, ${data.length} bytes → s3a://$bucket/$key (total $total)")
-          nextRow = Some(WRow.empty.set("part", part.toString).set("path", s"s3a://$bucket/$key")
-            .set("lines", n.toString).set("bytes", data.length.toString).set("source_url", url))
+          var bytes = 0L
+          outs.indices.foreach { k =>
+            if (counts(k) > 0) {
+              val key  = if (buckets > 1) f"${prefix}bucket=$k/$tag$part%05d.$ext" else f"$prefix$tag$part%05d.$ext"
+              val data = outs(k)._1.toByteArray
+              put(store, bucket, key, data); bytes += data.length
+            }
+          }
+          val where = if (buckets > 1) s"s3a://$bucket/${prefix}bucket=*/ ($buckets buckets)" else f"s3a://$bucket/$prefix$tag$part%05d.$ext"
+          ctx.log(s"[bulkImport] part $part: $n lines, $bytes bytes → $where (total $total)")
+          nextRow = Some(WRow.empty.set("part", part.toString).set("path", where)
+            .set("lines", n.toString).set("bytes", bytes.toString).set("source_url", url))
           part += 1
         }
       }
