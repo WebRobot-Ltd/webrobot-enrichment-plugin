@@ -1,2 +1,3 @@
 eu.webrobot.plugins.enrichment.GdeltSourceStage
 eu.webrobot.plugins.enrichment.HttpSourceStage
+eu.webrobot.plugins.enrichment.BulkImportStage
