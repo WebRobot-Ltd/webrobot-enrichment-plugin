@@ -52,6 +52,12 @@ def start_drones(binary, parm, extra):
         STATE[i]["lat"], STATE[i]["lon"] = home
     time.sleep(3)
     for i in range(N):
+        # MAVProxy records all telemetry and never trims it (about 18 GB per drone in three days, until the pod is
+        # evicted for lack of disk). Nobody reads it: both recordings go to /dev/null.
+        os.makedirs(f"/tmp/mavproxy{i}", exist_ok=True)
+        for name in ("mav.tlog", "mav.tlog.raw"):
+            if not os.path.lexists(f"/tmp/mavproxy{i}/{name}"):
+                os.symlink("/dev/null", f"/tmp/mavproxy{i}/{name}")
         procs.append(subprocess.Popen(["mavproxy.py", f"--master=tcp:127.0.0.1:{5760 + 10 * i}", f"--out=tcpin:0.0.0.0:{6000 + i}",
                                        f"--out=udp:127.0.0.1:{7000 + i}", "--daemon", "--non-interactive", f"--state-basedir=/tmp/mavproxy{i}"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
