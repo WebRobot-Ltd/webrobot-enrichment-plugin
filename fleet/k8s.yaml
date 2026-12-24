@@ -11,6 +11,13 @@ spec:
   template:
     metadata: {labels: {app: uav-fleet}}
     spec:
+      # m3mg1 holds the Jenkins build cache: the console build can only run there and needs its free CPU
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: kubernetes.io/hostname, operator: NotIn, values: [m3mg1]}
       containers:
       - name: fleet
         image: python:3.11-slim
